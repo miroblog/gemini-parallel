@@ -6,12 +6,70 @@ import asyncio
 import time
 import uuid
 import os
-from typing import List, Dict, Any, Optional, Union
+from typing import List, Dict, Any, Optional, Union, Type
 from google import genai
 from google.genai import types
 from tqdm.asyncio import tqdm
+from pydantic import BaseModel
 
 from .mongo_logger import MongoLogger
+
+
+def pydantic_to_genai_schema(model: Type[BaseModel]) -> types.Schema:
+    """
+    Convert a Pydantic model to a genai.types.Schema.
+
+    Args:
+        model: Pydantic BaseModel class
+
+    Returns:
+        genai.types.Schema object
+    """
+    schema = model.model_json_schema()
+
+    def convert_type(prop_schema: Dict[str, Any]) -> types.Schema:
+        """Convert JSON schema property to genai Schema."""
+        prop_type = prop_schema.get("type", "string")
+
+        # Handle arrays
+        if prop_type == "array":
+            items_schema = prop_schema.get("items", {})
+            return types.Schema(
+                type=types.Type.ARRAY,
+                items=convert_type(items_schema)
+            )
+
+        # Handle objects
+        if prop_type == "object":
+            properties = {}
+            for prop_name, prop_def in prop_schema.get("properties", {}).items():
+                properties[prop_name] = convert_type(prop_def)
+            return types.Schema(
+                type=types.Type.OBJECT,
+                properties=properties,
+                required=prop_schema.get("required", [])
+            )
+
+        # Handle primitive types
+        type_mapping = {
+            "string": types.Type.STRING,
+            "number": types.Type.NUMBER,
+            "integer": types.Type.INTEGER,
+            "boolean": types.Type.BOOLEAN,
+        }
+
+        return types.Schema(type=type_mapping.get(prop_type, types.Type.STRING))
+
+    # Convert top-level schema
+    properties = {}
+    for prop_name, prop_def in schema.get("properties", {}).items():
+        properties[prop_name] = convert_type(prop_def)
+
+    return types.Schema(
+        type=types.Type.OBJECT,
+        properties=properties,
+        required=schema.get("required", [])
+    )
 
 
 class ParallelExecutor:
@@ -145,7 +203,7 @@ class ParallelExecutor:
         self,
         items: List[Any],
         mode: str = "text",
-        response_schema: Optional[Any] = None,
+        response_schema: Optional[Union[Type[BaseModel], types.Schema]] = None,
         show_progress: bool = True
     ) -> List[Dict[str, Any]]:
         """
@@ -154,7 +212,7 @@ class ParallelExecutor:
         Args:
             items: List of inputs (prompts, content objects, etc.)
             mode: Processing mode ("text", "multimodal", "structured")
-            response_schema: Pydantic model or dict for structured output
+            response_schema: Pydantic BaseModel class or genai.types.Schema for structured output
             show_progress: Show progress bar
 
         Returns:
@@ -177,9 +235,14 @@ class ParallelExecutor:
             content = {"contents": item, "mode": mode}
 
             if mode == "structured" and response_schema:
+                # Convert Pydantic model to genai.types.Schema if needed
+                schema = response_schema
+                if isinstance(response_schema, type) and issubclass(response_schema, BaseModel):
+                    schema = pydantic_to_genai_schema(response_schema)
+
                 content["config"] = types.GenerateContentConfig(
                     response_mime_type="application/json",
-                    response_schema=response_schema,
+                    response_schema=schema,
                     temperature=0.1
                 )
 
